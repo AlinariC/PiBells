@@ -9,6 +9,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -90,6 +91,7 @@ loop_processes: List[subprocess.Popen] = []
 daemon_started = False
 pixelsis_sync_started = False
 music_sync_started = False
+music_sync_thread: Optional[threading.Thread] = None
 music_control_lock = threading.RLock()
 music_player: Optional[MusicPlayer] = None
 music_library: Optional[MusicLibrary] = None
@@ -1344,19 +1346,36 @@ def music_feature_enabled() -> bool:
     if explicit is not None:
         return explicit == "1"
     try:
-        if MUSIC_SETTINGS_FILE.is_symlink():
-            return False
-        data = MUSIC_SETTINGS_FILE.read_bytes()
+        descriptor = os.open(MUSIC_SETTINGS_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return False
+            data = os.read(descriptor, 4097)
+        finally:
+            os.close(descriptor)
         if len(data) > 4096:
             return False
         settings = json.loads(data)
         return isinstance(settings, dict) and settings.get("enabled") is True
-    except (OSError, ValueError, TypeError):
+    except Exception:
+        # Optional music configuration must never interrupt the legacy bell path.
         return False
 
 
 def music_runtime_ready() -> bool:
     return music_feature_enabled() and shutil.which("ffmpeg") is not None
+
+
+def music_background_allowed() -> bool:
+    return not any(os.environ.get(name) == "1" for name in (
+        "PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_THREADHALL_SYNC", "PIBELLS_DISABLE_PIXELSIS_SYNC",
+    ))
+
+
+def music_capability_ready() -> bool:
+    return (music_runtime_ready() and music_background_allowed() and music_sync_started
+            and music_sync_thread is not None and music_sync_thread.is_alive()
+            and not music_shutdown.is_set())
 
 
 def music_config_key(config: Dict[str, Any]) -> Optional[str]:
@@ -1701,15 +1720,18 @@ def music_sync_loop() -> None:
 
 
 def start_music_sync() -> None:
-    global music_sync_started
-    if (music_sync_started or not music_runtime_ready()
-            or os.environ.get("PIBELLS_DISABLE_DAEMON") == "1"
-            or os.environ.get("PIBELLS_DISABLE_THREADHALL_SYNC") == "1"
-            or os.environ.get("PIBELLS_DISABLE_PIXELSIS_SYNC") == "1"):
+    global music_sync_started, music_sync_thread
+    if music_sync_started or not music_runtime_ready() or not music_background_allowed():
         return
-    music_sync_started = True
     music_shutdown.clear()
-    threading.Thread(target=music_sync_loop, daemon=True, name="pibells-music-sync").start()
+    try:
+        music_sync_thread = threading.Thread(target=music_sync_loop, daemon=True, name="pibells-music-sync")
+        music_sync_thread.start()
+        music_sync_started = True
+    except Exception:
+        music_sync_thread = None
+        music_sync_started = False
+        print("Music worker could not start; existing bell services will continue")
 
 
 
@@ -1742,7 +1764,7 @@ def pair_pixelsis(body: PixelSISPairRequest) -> Dict[str, Any]:
 
 def pixelsis_sync_payload(config: Dict[str, Any]) -> Dict[str, Any]:
     payload = _music_sync_payload_without_capability(config)
-    if music_runtime_ready():
+    if music_capability_ready():
         payload["capabilities"]["music_library_v1"] = True
     return payload
 
@@ -2262,9 +2284,12 @@ def trigger_bell(
     loop: bool = False,
     output_keys: Optional[List[str]] = None,
 ) -> None:
-    if music_feature_enabled():
-        note_music_priority_started()
-    player = music_player if music_feature_enabled() else None
+    player = music_player
+    if player is not None or music_feature_enabled():
+        try:
+            note_music_priority_started()
+        except Exception:
+            print("Music priority timestamp could not be updated")
     if player is None:
         _trigger_bell_outputs(sound_file, loop=loop, output_keys=output_keys)
         return

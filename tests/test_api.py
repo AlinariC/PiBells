@@ -1791,3 +1791,67 @@ def test_music_local_settings_fail_closed_for_malformed_or_symlink_files(module,
     target.write_text('{"enabled":true}')
     module.MUSIC_SETTINGS_FILE.symlink_to(target)
     assert module.music_feature_enabled() is False
+
+
+def test_music_settings_reject_pipes_and_oversized_files_without_reading_them(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.os.mkfifo(module.MUSIC_SETTINGS_FILE)
+    assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.unlink()
+    module.MUSIC_SETTINGS_FILE.write_bytes(b" " * 4097 + b'{"enabled":true}')
+    assert module.music_feature_enabled() is False
+
+
+def test_music_settings_parser_recursion_cannot_block_a_legacy_bell(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.MUSIC_SETTINGS_FILE.write_text("[" * 1200 + "0" + "]" * 1200)
+    monkeypatch.setattr(module.json, "loads", lambda *args, **kwargs: (_ for _ in ()).throw(RecursionError("deep optional setting")))
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+
+
+@pytest.mark.parametrize("disabled_setting", ["missing", "malformed", "environment"])
+def test_existing_music_is_interrupted_even_when_opt_in_is_removed(module, monkeypatch, disabled_setting):
+    config, player = configure_silent_music(module, monkeypatch)
+    module._apply_music_commands(config, [silent_music_command("music_play", 1)], module.MusicVolumePolicy(), 1800)
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    if disabled_setting == "malformed":
+        module.MUSIC_SETTINGS_FILE.write_text("malformed")
+    elif disabled_setting == "environment":
+        monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    epoch = module.music_priority_epoch
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+    assert player.snapshot()["status"] == "interrupted"
+    assert module.music_priority_epoch == epoch + 1
+
+
+def test_music_capability_requires_a_running_enabled_worker(module, monkeypatch):
+    config, _ = configure_silent_music(module, monkeypatch)
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+    for name in ("PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_PIXELSIS_SYNC", "PIBELLS_DISABLE_THREADHALL_SYNC"):
+        monkeypatch.delenv(name, raising=False)
+    worker = SimpleNamespace(start=lambda: None, is_alive=lambda: True)
+    monkeypatch.setattr(module.threading, "Thread", lambda *args, **kwargs: worker)
+    module.start_music_sync()
+    assert module.pixelsis_sync_payload(config)["capabilities"]["music_library_v1"] is True
+    monkeypatch.setenv("PIBELLS_DISABLE_DAEMON", "1")
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+    monkeypatch.delenv("PIBELLS_DISABLE_DAEMON")
+    monkeypatch.setattr(worker, "is_alive", lambda: False)
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+
+
+def test_failed_music_worker_start_preserves_application_and_hides_capability(module, monkeypatch):
+    config, _ = configure_silent_music(module, monkeypatch)
+    for name in ("PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_PIXELSIS_SYNC", "PIBELLS_DISABLE_THREADHALL_SYNC"):
+        monkeypatch.delenv(name, raising=False)
+    worker = SimpleNamespace(start=lambda: (_ for _ in ()).throw(RuntimeError("fake start failure")))
+    monkeypatch.setattr(module.threading, "Thread", lambda *args, **kwargs: worker)
+    module.start_music_sync()
+    assert not module.music_sync_started
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
