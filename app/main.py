@@ -1068,6 +1068,10 @@ def run_pixelsis_command(command: Dict[str, Any]) -> str:
     trigger_options: Dict[str, Any] = {"loop": bool(payload.get("loop", False))}
     if "output_keys" in payload:
         trigger_options["output_keys"] = payload.get("output_keys")
+    if music_player is not None or music_feature_enabled():
+        action = emergency_action or (sound_key if sound_key in EMERGENCY_SOUND_KEYS else "")
+        if action:
+            trigger_options["music_action"] = action
     trigger_bell(sound_file, **trigger_options)
     return f"Played {audio_display_name(sound_file)} for {payload.get('label') or command_type}"
 
@@ -2283,19 +2287,25 @@ def trigger_bell(
     sound_file: str,
     loop: bool = False,
     output_keys: Optional[List[str]] = None,
+    music_action: Optional[str] = None,
 ) -> None:
     player = music_player
     if player is not None or music_feature_enabled():
         try:
-            note_music_priority_started()
+            with music_control_lock:
+                note_music_priority_started()
+                if player is None:
+                    player, _ = _music_services()
         except Exception:
-            print("Music priority timestamp could not be updated")
+            # A partially initialized player still needs the priority gate.
+            player = music_player
+            print("Music priority initialization failed; existing bells will continue")
     if player is None:
         _trigger_bell_outputs(sound_file, loop=loop, output_keys=output_keys)
         return
     processes: List[subprocess.Popen] = []
     try:
-        sound_key = next((key for key, filename in DEFAULT_AUDIO_KEY_FILES.items() if filename == sound_file), "")
+        sound_key = music_action or next((key for key, filename in DEFAULT_AUDIO_KEY_FILES.items() if filename == sound_file), "")
         try:
             player.begin_bell(emergency=sound_key in EMERGENCY_SOUND_KEYS - {"all_clear"}, all_clear=sound_key == "all_clear")
         except Exception:

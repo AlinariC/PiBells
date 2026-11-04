@@ -1855,3 +1855,60 @@ def test_failed_music_worker_start_preserves_application_and_hides_capability(mo
     module.start_music_sync()
     assert not module.music_sync_started
     assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+def test_first_bell_initializes_music_priority_before_first_sync(module, monkeypatch, emergency):
+    _, player = configure_silent_music(module, monkeypatch)
+    monkeypatch.setattr(module, "music_player", None)
+    created = []
+    monkeypatch.setattr(module, "MusicPlayer", lambda: created.append(player) or player)
+    process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: [process])
+    sound = "emergency-lockdown.mp3" if emergency else "bell-passing-classic.mp3"
+    module.trigger_bell(sound)
+    assert created == [player]
+    assert module.music_player is player
+    assert player.snapshot()["priority_active"] is True
+    assert player.snapshot()["emergency_active"] is emergency
+    command = silent_music_command("music_play", 1)
+    with pytest.raises(ValueError, match="bell or emergency"):
+        module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    monkeypatch.setattr(process, "poll", lambda: 0)
+    if emergency:
+        with pytest.raises(ValueError, match="bell or emergency"):
+            module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+        monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: [])
+        module.trigger_bell(module.DEFAULT_AUDIO_KEY_FILES["all_clear"])
+    module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["status"] == "starting"
+
+
+def test_optional_cold_music_initialization_failure_preserves_legacy_bell(module, monkeypatch):
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "1")
+    monkeypatch.setattr(module, "MusicPlayer", lambda: (_ for _ in ()).throw(RuntimeError("fake initialization failure")))
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+
+
+def test_custom_emergency_filenames_retain_semantic_music_priority(module, monkeypatch):
+    _, player = configure_silent_music(module, monkeypatch)
+    names = {"lockdown": "district-custom-lockdown.mp3", "all_clear": "district-custom-clear.mp3"}
+    monkeypatch.setattr(module, "audio_file_for_key", lambda key: names[key])
+    monkeypatch.setattr(module, "audio_display_name", lambda filename: filename)
+    process = SimpleNamespace(poll=lambda: None)
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda file, **kwargs: calls.append(file) or [process])
+    module.run_pixelsis_command({"type": "lockdown", "payload": {}})
+    assert player.snapshot()["emergency_active"] is True
+    monkeypatch.setattr(process, "poll", lambda: 0)
+    command = silent_music_command("music_play", 1)
+    with pytest.raises(ValueError, match="bell or emergency"):
+        module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    module.run_pixelsis_command({"type": "all_clear", "payload": {}})
+    assert player.snapshot()["emergency_active"] is False
+    assert calls == [names["lockdown"], names["all_clear"]]
+    module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["status"] == "starting"
