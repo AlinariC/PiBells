@@ -15,8 +15,11 @@ must be the JSON boolean `true`. This is application configuration and does not
 require changing the systemd unit, SSH or sudo permissions. Enabling it requires
 `ffmpeg`; a selected local output also requires `aplay`. It advertises
 `music_library_v1` through the existing device sync only when the feature is
-enabled and FFmpeg is available. Importing the application starts no music
-threads. The existing daemon/sync disable flags also prevent music startup.
+enabled, FFmpeg is available and its background worker is running. Importing the
+application starts no music threads. The existing daemon/sync disable flags also
+prevent music startup and capability advertisement. Restart the application after
+enabling the local setting. The settings reader accepts only a bounded regular
+file; pipes and symbolic links cannot block priority bells.
 
 The candidate uses clean PiBells baseline `d6030b5`. The original legacy pairing,
 configuration, bell sync, schedule, calendar, request and acknowledgement bodies
