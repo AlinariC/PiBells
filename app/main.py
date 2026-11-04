@@ -43,6 +43,7 @@ PIXELSIS_CONFIG_FILE = BASE_DIR / "pixelsis-pairing.json"
 LEGACY_THREADHALL_CONFIG_FILE = BASE_DIR / "threadhall-pairing.json"
 PIXELSIS_COMMAND_HISTORY_FILE = BASE_DIR / "pixelsis-command-history.json"
 MUSIC_DIR = BASE_DIR / "music"
+MUSIC_SETTINGS_FILE = BASE_DIR / "music-settings.json"
 MUSIC_COMMAND_HISTORY_FILE = BASE_DIR / "music-command-history.json"
 STATIC_DIR = BASE_DIR / "static"
 
@@ -1339,7 +1340,19 @@ def start_pixelsis_sync() -> None:
 
 
 def music_feature_enabled() -> bool:
-    return os.environ.get("PIBELLS_MUSIC_ENABLED", "0") == "1"
+    explicit = os.environ.get("PIBELLS_MUSIC_ENABLED")
+    if explicit is not None:
+        return explicit == "1"
+    try:
+        if MUSIC_SETTINGS_FILE.is_symlink():
+            return False
+        data = MUSIC_SETTINGS_FILE.read_bytes()
+        if len(data) > 4096:
+            return False
+        settings = json.loads(data)
+        return isinstance(settings, dict) and settings.get("enabled") is True
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def music_runtime_ready() -> bool:

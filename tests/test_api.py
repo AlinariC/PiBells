@@ -1758,3 +1758,36 @@ def test_music_reconnect_requires_a_new_manual_play(module, monkeypatch):
     module.sync_music_once()
     assert player.snapshot()["session_id"] == "session-d"
     assert player.snapshot()["status"] == "starting"
+
+
+def test_music_opt_in_defaults_off_without_environment_or_settings(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    assert not module.MUSIC_SETTINGS_FILE.exists()
+    assert module.music_feature_enabled() is False
+
+
+def test_music_opt_in_accepts_explicit_local_enabled_boolean(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.MUSIC_SETTINGS_FILE.write_text('{"enabled":true}')
+    assert module.music_feature_enabled() is True
+
+
+def test_music_environment_override_takes_precedence_over_local_settings(module, monkeypatch):
+    module.MUSIC_SETTINGS_FILE.write_text('{"enabled":true}')
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.write_text('malformed')
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "1")
+    assert module.music_feature_enabled() is True
+
+
+def test_music_local_settings_fail_closed_for_malformed_or_symlink_files(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    for text in ('malformed', '[]', 'true', '{}', '{"enabled":1}', '{"enabled":"true"}', '{"enabled":false}'):
+        module.MUSIC_SETTINGS_FILE.write_text(text)
+        assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.unlink()
+    target = module.BASE_DIR / "untrusted-settings.json"
+    target.write_text('{"enabled":true}')
+    module.MUSIC_SETTINGS_FILE.symlink_to(target)
+    assert module.music_feature_enabled() is False

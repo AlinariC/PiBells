@@ -1,6 +1,18 @@
 # Local music control
 
-Music is opt-in: `PIBELLS_MUSIC_ENABLED` defaults to `0`. Enabling it requires
+Music is opt-in and defaults off. An explicit `PIBELLS_MUSIC_ENABLED` takes
+precedence: `1` enables music and `0` forces it off. When that environment setting
+is absent, an application owner can enable music with a private
+`music-settings.json` in `PIBELLS_BASE_DIR` (normally the application directory):
+
+```json
+{"enabled": true}
+```
+
+Keep this file owned by the service account with mode `0600`. Missing, malformed,
+non-object, oversized and symbolic-link settings files fail closed; `enabled`
+must be the JSON boolean `true`. This is application configuration and does not
+require changing the systemd unit, SSH or sudo permissions. Enabling it requires
 `ffmpeg`; a selected local output also requires `aplay`. It advertises
 `music_library_v1` through the existing device sync only when the feature is
 enabled and FFmpeg is available. Importing the application starts no music
@@ -64,11 +76,13 @@ test guard that rejects real subprocesses, HTTP requests and socket traffic.
 They do not exercise physical audio. Do not test by playing a song, bell or tone
 through production equipment.
 
-The deployed Pi source versions, service environments, output wiring, receiver
-buffering and audible pause/volume behavior remain unverified. A compatible
-repository baseline is not proof of the deployed version. Keep the feature
-disabled until the exact installed source/configuration is inspected read-only
-and a rollback is prepared. Deployment, service restarts and activation require
-the separately approved maintenance window. Do not run `install.sh` during
-school: it upgrades packages, pulls source and restarts services. Audible testing
-requires separate explicit authorization; it is excluded from this rollout.
+Compare the candidate with the actual installed source and service configuration
+and prepare a rollback before activation. Output wiring, receiver buffering and
+audible pause/volume behavior require separate physical verification. Deployment,
+service restarts and activation require the approved maintenance window. Where
+the service account owns its application and systemd already has `Restart=always`,
+an approved supervised recycle can use SIGTERM to the verified service MainPID;
+verify its account and command line first. Do not alter SSH/sudo, the Python
+launcher or the unit to obtain additional privileges. Do not run `install.sh`
+during school: it upgrades packages, pulls source and restarts services. Audible
+testing requires separate explicit authorization; it is excluded from this rollout.
