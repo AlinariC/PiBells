@@ -24,6 +24,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from .threadhall_tls import SyncTlsHistory, sync_opener
 
 BASE_DIR = Path(os.environ.get("PIBELLS_BASE_DIR", Path(__file__).resolve().parent.parent)).resolve()
 SCHEDULE_FILE = BASE_DIR / "schedule.json"
@@ -811,6 +812,9 @@ def safe_pixelsis_status() -> Dict[str, Any]:
     }
 
 
+pixelsis_tls_history = SyncTlsHistory()
+
+
 def pixelsis_request(
     config: Dict[str, Any],
     path: str,
@@ -821,6 +825,24 @@ def pixelsis_request(
 ) -> Dict[str, Any]:
     base_url = normalize_pixelsis_base_url(str(config.get("base_url") or ""))
     url = f"{base_url}/{path.lstrip('/')}"
+    token = token if token is not None else str(config.get("token") or "")
+    sync = method == "POST" and path.lstrip("/") == "api/pibells/v1/sync"
+    pairing = None
+    observation = None
+    attempt = None
+
+    def record_tls(value):
+        nonlocal observation
+        observation = value
+
+    if sync:
+        if token and urllib.parse.urlsplit(base_url).scheme == "https":
+            pairing = (base_url, str(config.get("device_uuid") or ""), hashlib.sha256(token.encode("utf-8")).digest())
+        attempt, previous_tls = pixelsis_tls_history.start(pairing)
+        if payload is not None and previous_tls is not None:
+            telemetry = payload.get("telemetry")
+            if isinstance(telemetry, dict):
+                payload = {**payload, "telemetry": {**telemetry, "tls_transport": previous_tls}}
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     headers = {
         "Accept": "application/json",
@@ -828,12 +850,12 @@ def pixelsis_request(
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
-    token = token if token is not None else str(config.get("token") or "")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=12) as response:
+        open_request = sync_opener(record_tls).open if sync else urllib.request.urlopen
+        with open_request(request, timeout=12) as response:
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="ignore")
@@ -848,9 +870,12 @@ def pixelsis_request(
     if not body:
         return {}
     try:
-        return json.loads(body)
+        decoded = json.loads(body)
     except json.JSONDecodeError:
         raise HTTPException(status_code=502, detail="PixelSIS returned invalid JSON")
+    if attempt is not None and isinstance(decoded, dict) and decoded.get("ok") is True:
+        pixelsis_tls_history.finish(attempt, pairing, observation)
+    return decoded
 
 
 def pair_pixelsis(body: PixelSISPairRequest) -> Dict[str, Any]:
@@ -885,6 +910,7 @@ def pair_pixelsis(body: PixelSISPairRequest) -> Dict[str, Any]:
     token = str(data.get("token") or "")
     if not token:
         raise HTTPException(status_code=502, detail="PixelSIS did not return a device token")
+    pixelsis_tls_history.clear()
     save_pixelsis_config({
         "enabled": True,
         "base_url": config["base_url"],

@@ -61,6 +61,54 @@ def test_first_run_setup_creates_admin(module):
         assert "session" in login.headers.get("set-cookie", "")
 
 
+def test_sync_reports_only_the_previous_accepted_tls_observation(module, monkeypatch):
+    import io
+    import json
+    import time
+    import urllib.error
+    from types import SimpleNamespace
+
+    from app.threadhall_tls import TlsObservation
+
+    bodies = []
+
+    def fake_opener(record):
+        def send(request, timeout):
+            assert request.get_header("Authorization") == "Bearer fictional-test-token"
+            assert timeout == 12
+            bodies.append(json.loads(request.data))
+            if len(bodies) == 3:
+                raise urllib.error.URLError("fictional failure")
+            record(TlsObservation("TLSv1.3", "X25519MLKEM768", time.monotonic()))
+            return io.BytesIO(b'{"ok":true}')
+
+        return SimpleNamespace(open=send)
+
+    monkeypatch.setattr(module, "sync_opener", fake_opener)
+    config = {
+        "base_url": "https://threadhall.example.test",
+        "token": "fictional-test-token",
+        "device_uuid": "controller-1",
+    }
+
+    def sync():
+        return module.pixelsis_request(
+            config, "api/pibells/v1/sync", method="POST", payload={"telemetry": {"fixture": 1}}
+        )
+
+    assert sync() == {"ok": True}
+    assert sync() == {"ok": True}
+    with pytest.raises(module.HTTPException, match="fictional failure"):
+        sync()
+    assert sync() == {"ok": True}
+    assert bodies[0]["telemetry"] == {"fixture": 1}
+    assert bodies[1]["telemetry"] == {
+        "fixture": 1,
+        "tls_transport": {"protocol": "TLSv1.3", "group": "X25519MLKEM768", "age_seconds": 0},
+    }
+    assert bodies[3]["telemetry"] == {"fixture": 1}
+
+
 def test_test_sound_accepts_existing_audio(module, authed_client, monkeypatch):
     (module.AUDIO_DIR / "bell.mp3").write_bytes(b"fake mp3")
     calls = []

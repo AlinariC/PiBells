@@ -35,7 +35,7 @@ PiBells turns a Raspberry Pi into a browser-managed bell controller. It can play
 ## Hardware
 
 - Raspberry Pi 4 or newer recommended
-- Raspberry Pi OS Lite 64-bit
+- Raspberry Pi OS Lite 64-bit based on Debian Trixie for new installations. Existing Bookworm controllers remain supported.
 - Network connection by Ethernet or Wi-Fi
 - Optional Barix Exstreamer devices or a local speaker
 
@@ -69,6 +69,27 @@ PIBELLS_DISABLE_DAEMON=1 uvicorn app.main:app --reload
 Then open `http://127.0.0.1:8000/`.
 
 Runtime data such as `pibells-auth.json`, `audio.json`, and `buttons.json` is intentionally ignored by git.
+
+## Threadhall TLS
+
+Current arm64 Trixie Lite images ship OpenSSL 3.5, whose default TLS 1.3 offer
+includes the hybrid `X25519MLKEM768` group. The Threadhall HTTPS endpoint selects
+the group. Legacy Bookworm ships OpenSSL 3.0 and uses classical key agreement.
+See the [Raspberry Pi OS release inventory](https://www.raspberrypi.com/software/operating-systems/)
+and [OpenSSL group documentation](https://docs.openssl.org/3.5/man3/SSL_CTX_set1_curves/).
+
+When the PiBells service uses an operator-provided Python 3.15 or later, it can
+report the group from its last successful HTTPS sync on the next check-in.
+Use an interpreter linked to OpenSSL 3.5 or later for hybrid TLS and build
+the PiBells venv with that interpreter. The installer continues to use the OS
+Python. A controller without the socket accessor can still sync and appears as
+Unknown in Threadhall.
+
+Check the service interpreter's OpenSSL version and reporting support with:
+
+```bash
+~/pibells-venv/bin/python -c 'import ssl; print(ssl.OPENSSL_VERSION); print(hasattr(ssl.SSLSocket, "group"))'
+```
 
 ## Default audio samples
 
