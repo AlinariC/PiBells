@@ -21,7 +21,7 @@ prevent music startup and capability advertisement. Restart the application afte
 enabling the local setting. The settings reader accepts only a bounded regular
 file; pipes and symbolic links cannot block priority bells.
 
-The candidate uses clean PiBells baseline `d6030b5`. The original legacy pairing,
+This port uses PiBells main baseline `5d9d378`. The original legacy pairing,
 configuration, bell sync, schedule, calendar, request and acknowledgement bodies
 are preserved behind opt-in feature wrappers. Music accepts existing paired
 configurations without a newer `authority` object. Its private cache/journal
@@ -53,7 +53,10 @@ not repeat automatically.
 ## Cache, commands and priorities
 
 The separate music sync polls every two seconds while active/paused and five
-seconds while idle, independently of the bell sync. Authenticated downloads run
+seconds while idle, independently of the bell sync. The request includes the
+paired device UUID and cache readiness. A native Threadhall response sets
+`native_receipts: true` so acknowledgements use the paired music-only route.
+Existing servers continue to receive legacy acknowledgements. Authenticated downloads run
 on a separate worker so cache population cannot block Stop polling. Network
 requests have timeouts; dashboard Stop is not instantaneous.
 

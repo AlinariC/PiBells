@@ -1511,7 +1511,7 @@ def _music_queue_library(config: Dict[str, Any], tracks: list, generation: int) 
     music_library_worker.start()
 
 
-def _music_queue_acknowledgements(config: Dict[str, Any]) -> None:
+def _music_queue_acknowledgements(config: Dict[str, Any], native_receipts: bool) -> None:
     global music_ack_worker
     if music_ack_worker is not None and music_ack_worker.is_alive():
         return
@@ -1525,7 +1525,15 @@ def _music_queue_acknowledgements(config: Dict[str, Any]) -> None:
             try:
                 if music_config_key(load_threadhall_config()) != captured_key:
                     return
-                acknowledge_threadhall_command(config, command_id, outcome["status"], outcome["summary"], outcome.get("detail", {}))
+                if native_receipts:
+                    receipt = paired_music_request(config, {
+                        "device_uuid": config["device_uuid"],
+                        "status": outcome["status"],
+                    }, f"api/pibells/v1/music/commands/{command_id}/ack")
+                    if receipt.get("ok") is not True:
+                        return
+                else:
+                    acknowledge_threadhall_command(config, command_id, outcome["status"], outcome["summary"], outcome.get("detail", {}))
                 with music_control_lock:
                     current = _music_history(config)
                     if command_id in current["commands"]:
@@ -1662,7 +1670,7 @@ def sync_music_once() -> Dict[str, Any]:
         if player.snapshot()["session_id"] is None and history.get("last_session_id"):
             player.restore_stopped_session(history["last_session_id"], history["highest_revision"], history["closed_sessions"])
         ready = library.readiness() if library.owner == pairing_identity(config) else []
-        payload = {"music": player.snapshot(), "music_library": ready}
+        payload = {"device_uuid": config["device_uuid"], "music": player.snapshot(), "music_library": ready}
     sent_monotonic = time.monotonic()
     try:
         response = paired_music_request(config, payload)
@@ -1709,7 +1717,7 @@ def sync_music_once() -> Dict[str, Any]:
         if not isinstance(commands, list) or len(commands) > 100:
             raise ValueError("Invalid music command batch")
         _apply_music_commands(config, commands, policy, maximum)
-        _music_queue_acknowledgements(config)
+        _music_queue_acknowledgements(config, data.get("native_receipts") is True)
         return {"poll_seconds": 2 if player.snapshot()["status"] in {"starting", "playing", "paused"} else 5}
 
 

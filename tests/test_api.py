@@ -1760,6 +1760,40 @@ def test_music_reconnect_requires_a_new_manual_play(module, monkeypatch):
     assert player.snapshot()["status"] == "starting"
 
 
+@pytest.mark.parametrize("native_receipts", [True, False])
+def test_music_receipts_stay_on_the_selected_protocol(module, monkeypatch, native_receipts):
+    acknowledge = module._music_queue_acknowledgements
+    config, _ = configure_silent_music(module, monkeypatch)
+    history = module._music_history(config)
+    history["commands"]["command-1"] = {
+        "pending_ack": True, "status": "acknowledged", "summary": "Accepted",
+    }
+    module._save_music_history(history)
+    calls = []
+
+    class InlineWorker:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    def native_request(paired, payload, path):
+        calls.append((paired, path, payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(module.threading, "Thread", InlineWorker)
+    monkeypatch.setattr(module, "paired_music_request", native_request)
+    monkeypatch.setattr(module, "acknowledge_threadhall_command", lambda *args: calls.append(args))
+    acknowledge(config, native_receipts)
+    if native_receipts:
+        assert calls == [(config, "api/pibells/v1/music/commands/command-1/ack",
+                          {"device_uuid": "controller-a", "status": "acknowledged"})]
+    else:
+        assert calls == [(config, "command-1", "acknowledged", "Accepted", {})]
+    assert module._music_history(config)["commands"]["command-1"]["pending_ack"] is False
+
+
 def test_music_opt_in_defaults_off_without_environment_or_settings(module, monkeypatch):
     monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
     assert not module.MUSIC_SETTINGS_FILE.exists()

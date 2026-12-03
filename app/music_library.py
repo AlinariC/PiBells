@@ -60,8 +60,9 @@ def _open_download(url: str, headers: Dict[str, str]):
     return opener.open(request, timeout=12)
 
 
-def paired_music_request(config: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
-    url = download_url(config, "api/pibells/v1/music/sync")
+def paired_music_request(config: Dict[str, Any], payload: Dict[str, Any],
+                         path: str = "api/pibells/v1/music/sync") -> Dict[str, Any]:
+    url = download_url(config, path)
     request = urllib.request.Request(
         url, data=json.dumps(payload, separators=(",", ":")).encode(), method="POST",
         headers={"Authorization": f"Bearer {config['token']}", "Accept": "application/json", "Content-Type": "application/json"},
