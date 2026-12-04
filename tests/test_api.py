@@ -1,5 +1,9 @@
 import importlib
 import sys
+import threading
+import time
+from datetime import timedelta, timezone
+from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 
@@ -1504,3 +1508,441 @@ def test_remote_schedule_ingestion_preserves_each_output_mode(module):
     assert entries["legacy"].output_keys is None
     assert entries["silent"].output_keys == []
     assert entries["zone"].output_keys == ["192.168.1.10:3030"]
+
+
+def configure_silent_music(module, monkeypatch):
+    """No real process, request, output, or background cache/ACK worker is used."""
+    from app.music_library import pairing_identity
+    from app.music_player import MusicPlayer
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "1")
+    monkeypatch.delenv("THREADHALL_BASE_URL", raising=False)
+    monkeypatch.delenv("THREADHALL_PIBELLS_TOKEN", raising=False)
+    monkeypatch.delenv("PIBELLS_PIXELSIS_BASE_URL", raising=False)
+    monkeypatch.delenv("PIBELLS_PIXELSIS_DEVICE_TOKEN", raising=False)
+    monkeypatch.setattr(module.shutil, "which", lambda name: "/never-executed/" + name)
+    config = module.save_threadhall_config({
+        "enabled": True, "base_url": "https://music.example.test", "token": "fake-only-token",
+        "device_uuid": "controller-a",
+    })
+
+    def no_process(*args, **kwargs):
+        raise AssertionError("This test must not create any process")
+
+    player = MusicPlayer(popen=no_process, terminate=lambda processes: None, run_thread=False)
+    path = module.BASE_DIR / "cached.mp3"
+    path.write_bytes(b"ID3fake-only")
+    library = SimpleNamespace(owner=pairing_identity(config), readiness=lambda: [],
+                              path_for=lambda track_id: path, reset=lambda: None)
+    monkeypatch.setattr(module, "music_player", player)
+    monkeypatch.setattr(module, "music_library", library)
+    monkeypatch.setattr(module, "_music_queue_library", lambda *args: None)
+    monkeypatch.setattr(module, "_music_queue_acknowledgements", lambda *args: None)
+    monkeypatch.setattr(module, "resolve_output_targets", lambda keys: ([], True))
+    return config, player
+
+
+def silent_music_command(kind, revision, *, session_id="session-a", requested_seconds=0):
+    now = datetime.now(timezone.utc)
+    return {"id": f"command-{revision}", "type": kind, "payload": {
+        "session_id": session_id, "revision": revision, "track_id": "track-a",
+        "volume_percent": 25, "muted": False, "output_keys": ["local"],
+        "expires_at": (now + timedelta(minutes=10)).isoformat(),
+        "command_expires_at": (now + timedelta(seconds=30)).isoformat(),
+        "requested_at": (now + timedelta(seconds=requested_seconds)).isoformat(),
+    }}
+
+
+def silent_music_response(commands=(), *, enabled=True):
+    return {"data": {"enabled": enabled, "server_time": datetime.now(timezone.utc).isoformat(),
+                     "policy": {"default_volume_percent": 25, "max_volume_percent": 50, "max_session_seconds": 1800},
+                     "library": {"tracks": []}, "commands": list(commands)}}
+
+
+def test_music_feature_disabled_never_starts_a_thread(module, monkeypatch):
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    monkeypatch.setattr(module.threading, "Thread", lambda *a, **k: pytest.fail("Music thread started while disabled"))
+    module.start_music_sync()
+    assert module.music_player is None
+    assert not module.music_sync_started
+
+
+def test_music_daemon_disable_flags_prevent_background_start(module, monkeypatch):
+    configure_silent_music(module, monkeypatch)
+    monkeypatch.setattr(module.threading, "Thread", lambda *a, **k: pytest.fail("Music thread started in a disabled test runtime"))
+    module.start_music_sync()
+    assert not module.music_sync_started
+
+
+def test_music_stop_does_not_wait_for_the_bell_network_request(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    command = silent_music_command("music_stop", 5)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([command]))
+    acquired, release = threading.Event(), threading.Event()
+
+    def blocked_bell_request(*args, **kwargs):
+        acquired.set()
+        release.wait(2)
+        return {}
+
+    monkeypatch.setattr(module, "pixelsis_request", blocked_bell_request)
+
+    def hold_bell_sync_request():
+        module.pixelsis_request(config, "api/pibells/v1/sync", method="POST", payload={})
+
+    holder = threading.Thread(target=hold_bell_sync_request)
+    holder.start()
+    assert acquired.wait(1)
+    try:
+        started = time.monotonic()
+        module.sync_music_once()
+        assert time.monotonic() - started < 0.5
+        assert player.snapshot()["status"] == "stopped"
+        assert player.snapshot()["revision"] == 5
+        assert player.snapshot()["applied_revision"] == 5
+    finally:
+        release.set()
+        holder.join(timeout=1)
+
+
+def test_music_late_play_response_cannot_survive_authority_rotation(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+
+    def response(*args):
+        module.begin_music_authority_change()
+        module.save_threadhall_config({"token": "different-fake-token"})
+        module.finish_music_authority_change(module.load_threadhall_config())
+        return silent_music_response([silent_music_command("music_play", 1)])
+
+    monkeypatch.setattr(module, "paired_music_request", response)
+    module.sync_music_once()
+    assert player.snapshot()["status"] == "idle"
+    assert player.snapshot()["session_id"] is None
+    assert not module.MUSIC_COMMAND_HISTORY_FILE.exists()
+
+
+def test_music_late_play_response_is_discarded_if_a_local_bell_started(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+
+    def response(*args):
+        module.note_music_priority_started()
+        player.begin_bell()
+        player.complete_bell_start([])
+        return silent_music_response([silent_music_command("music_play", 1)])
+
+    monkeypatch.setattr(module, "paired_music_request", response)
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] is None
+    assert not module.MUSIC_COMMAND_HISTORY_FILE.exists()
+
+
+def test_music_stop_in_same_batch_suppresses_an_older_unseen_play(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    commands = [silent_music_command("music_play", 1), silent_music_command("music_stop", 2)]
+    module._apply_music_commands(config, commands, module.MusicVolumePolicy(), 1800)
+    actual = player.snapshot()
+    assert actual["status"] == "stopped"
+    assert actual["revision"] == actual["applied_revision"] == 2
+    history = module._music_history(config)
+    assert history["highest_revision"] == 2
+    assert history["commands"]["command-1"]["status"] == "failed"
+
+
+def test_music_play_followed_by_volume_is_not_dropped(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    play, volume = silent_music_command("music_play", 1), silent_music_command("music_volume", 2)
+    volume["payload"]["expires_at"] = play["payload"]["expires_at"]
+    volume["payload"]["volume_percent"] = 35
+    module._apply_music_commands(config, [play, volume], module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["status"] == "starting"
+    assert player.snapshot()["revision"] == 2
+    assert player.snapshot()["volume_percent"] == 35
+    assert player.snapshot()["applied_revision"] is None
+    module._apply_music_commands(config, [play], module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["revision"] == 2
+
+
+def test_music_manual_priority_revision_rejects_unseen_old_play(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    module.record_music_priority_revision(9)
+    module._apply_music_commands(config, [silent_music_command("music_play", 8)], module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["session_id"] is None
+    assert module._music_history(config)["highest_revision"] == 9
+
+
+def test_music_request_before_bell_is_rejected_but_new_manual_play_is_allowed(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    module.note_music_priority_started()
+    old = silent_music_command("music_play", 1, requested_seconds=-10)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([old]))
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] is None
+    fresh = silent_music_command("music_play", 2, session_id="session-b", requested_seconds=1)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([fresh]))
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] == "session-b"
+    assert player.snapshot()["status"] == "starting"
+
+
+def test_music_server_disable_stops_current_session_without_command(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    module._apply_music_commands(config, [silent_music_command("music_play", 1)], module.MusicVolumePolicy(), 1800)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response(enabled=False))
+    module.sync_music_once()
+    assert player.snapshot()["status"] == "stopped"
+
+
+def test_music_bell_wrapper_keeps_original_outputs_and_priority_gate(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    module._apply_music_commands(config, [silent_music_command("music_play", 1)], module.MusicVolumePolicy(), 1800)
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda file, **options: calls.append((file, options)) or [])
+    module.trigger_bell("bell-passing-classic.mp3", output_keys=["local"])
+    assert calls == [("bell-passing-classic.mp3", {"loop": False, "output_keys": ["local"]})]
+    assert player.snapshot()["status"] == "interrupted"
+    assert not player.snapshot()["priority_active"]
+
+
+def test_music_failure_cannot_prevent_a_priority_bell(module, monkeypatch):
+    configure_silent_music(module, monkeypatch)
+    calls = []
+    monkeypatch.setattr(module.music_player, "begin_bell", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("fake music failure")))
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    module.trigger_bell("emergency-lockdown.mp3")
+    assert calls == [("emergency-lockdown.mp3",)]
+
+
+def test_legacy_pairing_without_authority_remains_enabled_and_preserves_schedules(module, monkeypatch):
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    monkeypatch.delenv("PIBELLS_PIXELSIS_DEVICE_TOKEN", raising=False)
+    monkeypatch.delenv("THREADHALL_PIBELLS_TOKEN", raising=False)
+    module.save_all_schedules({"active": "Office Local", "schedules": {"Office Local": []}})
+    schedule_before = module.SCHEDULE_FILE.read_bytes()
+    config = module.save_pixelsis_config({"enabled": True, "base_url": "https://legacy.example.test", "device_uuid": "legacy-controller", "token": "fake-legacy-token"})
+    assert "authority" not in config
+    assert module.safe_pixelsis_status()["enabled"] is True
+    assert module.safe_pixelsis_status()["paired"] is True
+    assert module.music_config_key(config) is not None
+    assert module.SCHEDULE_FILE.read_bytes() == schedule_before
+    assert not module.MUSIC_DIR.exists()
+    assert not module.MUSIC_COMMAND_HISTORY_FILE.exists()
+
+
+def test_legacy_pair_response_without_authority_is_still_accepted(module, monkeypatch):
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    monkeypatch.setattr(module, "get_local_ip", lambda: "0.0.0.0")
+    monkeypatch.setattr(module, "dashboard", lambda: {})
+    monkeypatch.setattr(module, "pixelsis_request", lambda *args, **kwargs: {"data": {"token": "fake-legacy-token", "protocol_version": 1}})
+    result = module.pair_pixelsis(module.PixelSISPairRequest(base_url="https://legacy.example.test", pairing_code="TEST-CODE", name="Test controller"))
+    assert result["paired"] is True
+    assert result["enabled"] is True
+    assert "authority" not in module.load_pixelsis_config()
+
+
+def test_music_reconnect_requires_a_new_manual_play(module, monkeypatch):
+    config, player = configure_silent_music(module, monkeypatch)
+    old = silent_music_command("music_play", 1, requested_seconds=-10)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([old]))
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] is None
+    fresh = silent_music_command("music_play", 2, session_id="session-b", requested_seconds=1)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([fresh]))
+    module.sync_music_once()
+    assert player.snapshot()["status"] == "starting"
+    module.music_connection_lost()
+    before_reconnect = silent_music_command("music_play", 3, session_id="session-c", requested_seconds=-10)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([before_reconnect]))
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] != "session-c"
+    after_reconnect = silent_music_command("music_play", 4, session_id="session-d", requested_seconds=1)
+    monkeypatch.setattr(module, "paired_music_request", lambda *args: silent_music_response([after_reconnect]))
+    module.sync_music_once()
+    assert player.snapshot()["session_id"] == "session-d"
+    assert player.snapshot()["status"] == "starting"
+
+
+@pytest.mark.parametrize("native_receipts", [True, False])
+def test_music_receipts_stay_on_the_selected_protocol(module, monkeypatch, native_receipts):
+    acknowledge = module._music_queue_acknowledgements
+    config, _ = configure_silent_music(module, monkeypatch)
+    history = module._music_history(config)
+    history["commands"]["command-1"] = {
+        "pending_ack": True, "status": "acknowledged", "summary": "Accepted",
+    }
+    module._save_music_history(history)
+    calls = []
+
+    class InlineWorker:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    def native_request(paired, payload, path):
+        calls.append((paired, path, payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(module.threading, "Thread", InlineWorker)
+    monkeypatch.setattr(module, "paired_music_request", native_request)
+    monkeypatch.setattr(module, "acknowledge_threadhall_command", lambda *args: calls.append(args))
+    acknowledge(config, native_receipts)
+    if native_receipts:
+        assert calls == [(config, "api/pibells/v1/music/commands/command-1/ack",
+                          {"device_uuid": "controller-a", "status": "acknowledged"})]
+    else:
+        assert calls == [(config, "command-1", "acknowledged", "Accepted", {})]
+    assert module._music_history(config)["commands"]["command-1"]["pending_ack"] is False
+
+
+def test_music_opt_in_defaults_off_without_environment_or_settings(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    assert not module.MUSIC_SETTINGS_FILE.exists()
+    assert module.music_feature_enabled() is False
+
+
+def test_music_opt_in_accepts_explicit_local_enabled_boolean(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.MUSIC_SETTINGS_FILE.write_text('{"enabled":true}')
+    assert module.music_feature_enabled() is True
+
+
+def test_music_environment_override_takes_precedence_over_local_settings(module, monkeypatch):
+    module.MUSIC_SETTINGS_FILE.write_text('{"enabled":true}')
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.write_text('malformed')
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "1")
+    assert module.music_feature_enabled() is True
+
+
+def test_music_local_settings_fail_closed_for_malformed_or_symlink_files(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    for text in ('malformed', '[]', 'true', '{}', '{"enabled":1}', '{"enabled":"true"}', '{"enabled":false}'):
+        module.MUSIC_SETTINGS_FILE.write_text(text)
+        assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.unlink()
+    target = module.BASE_DIR / "untrusted-settings.json"
+    target.write_text('{"enabled":true}')
+    module.MUSIC_SETTINGS_FILE.symlink_to(target)
+    assert module.music_feature_enabled() is False
+
+
+def test_music_settings_reject_pipes_and_oversized_files_without_reading_them(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.os.mkfifo(module.MUSIC_SETTINGS_FILE)
+    assert module.music_feature_enabled() is False
+    module.MUSIC_SETTINGS_FILE.unlink()
+    module.MUSIC_SETTINGS_FILE.write_bytes(b" " * 4097 + b'{"enabled":true}')
+    assert module.music_feature_enabled() is False
+
+
+def test_music_settings_parser_recursion_cannot_block_a_legacy_bell(module, monkeypatch):
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    module.MUSIC_SETTINGS_FILE.write_text("[" * 1200 + "0" + "]" * 1200)
+    monkeypatch.setattr(module.json, "loads", lambda *args, **kwargs: (_ for _ in ()).throw(RecursionError("deep optional setting")))
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+
+
+@pytest.mark.parametrize("disabled_setting", ["missing", "malformed", "environment"])
+def test_existing_music_is_interrupted_even_when_opt_in_is_removed(module, monkeypatch, disabled_setting):
+    config, player = configure_silent_music(module, monkeypatch)
+    module._apply_music_commands(config, [silent_music_command("music_play", 1)], module.MusicVolumePolicy(), 1800)
+    monkeypatch.delenv("PIBELLS_MUSIC_ENABLED", raising=False)
+    if disabled_setting == "malformed":
+        module.MUSIC_SETTINGS_FILE.write_text("malformed")
+    elif disabled_setting == "environment":
+        monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "0")
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    epoch = module.music_priority_epoch
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+    assert player.snapshot()["status"] == "interrupted"
+    assert module.music_priority_epoch == epoch + 1
+
+
+def test_music_capability_requires_a_running_enabled_worker(module, monkeypatch):
+    config, _ = configure_silent_music(module, monkeypatch)
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+    for name in ("PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_PIXELSIS_SYNC", "PIBELLS_DISABLE_THREADHALL_SYNC"):
+        monkeypatch.delenv(name, raising=False)
+    worker = SimpleNamespace(start=lambda: None, is_alive=lambda: True)
+    monkeypatch.setattr(module.threading, "Thread", lambda *args, **kwargs: worker)
+    module.start_music_sync()
+    assert module.pixelsis_sync_payload(config)["capabilities"]["music_library_v1"] is True
+    monkeypatch.setenv("PIBELLS_DISABLE_DAEMON", "1")
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+    monkeypatch.delenv("PIBELLS_DISABLE_DAEMON")
+    monkeypatch.setattr(worker, "is_alive", lambda: False)
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+
+
+def test_failed_music_worker_start_preserves_application_and_hides_capability(module, monkeypatch):
+    config, _ = configure_silent_music(module, monkeypatch)
+    for name in ("PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_PIXELSIS_SYNC", "PIBELLS_DISABLE_THREADHALL_SYNC"):
+        monkeypatch.delenv(name, raising=False)
+    worker = SimpleNamespace(start=lambda: (_ for _ in ()).throw(RuntimeError("fake start failure")))
+    monkeypatch.setattr(module.threading, "Thread", lambda *args, **kwargs: worker)
+    module.start_music_sync()
+    assert not module.music_sync_started
+    assert "music_library_v1" not in module.pixelsis_sync_payload(config)["capabilities"]
+
+
+@pytest.mark.parametrize("emergency", [False, True])
+def test_first_bell_initializes_music_priority_before_first_sync(module, monkeypatch, emergency):
+    _, player = configure_silent_music(module, monkeypatch)
+    monkeypatch.setattr(module, "music_player", None)
+    created = []
+    monkeypatch.setattr(module, "MusicPlayer", lambda: created.append(player) or player)
+    process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: [process])
+    sound = "emergency-lockdown.mp3" if emergency else "bell-passing-classic.mp3"
+    module.trigger_bell(sound)
+    assert created == [player]
+    assert module.music_player is player
+    assert player.snapshot()["priority_active"] is True
+    assert player.snapshot()["emergency_active"] is emergency
+    command = silent_music_command("music_play", 1)
+    with pytest.raises(ValueError, match="bell or emergency"):
+        module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    monkeypatch.setattr(process, "poll", lambda: 0)
+    if emergency:
+        with pytest.raises(ValueError, match="bell or emergency"):
+            module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+        monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: [])
+        module.trigger_bell(module.DEFAULT_AUDIO_KEY_FILES["all_clear"])
+    module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["status"] == "starting"
+
+
+def test_optional_cold_music_initialization_failure_preserves_legacy_bell(module, monkeypatch):
+    monkeypatch.setenv("PIBELLS_MUSIC_ENABLED", "1")
+    monkeypatch.setattr(module, "MusicPlayer", lambda: (_ for _ in ()).throw(RuntimeError("fake initialization failure")))
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda *args, **kwargs: calls.append(args) or [])
+    module.trigger_bell("bell-passing-classic.mp3")
+    assert calls == [("bell-passing-classic.mp3",)]
+
+
+def test_custom_emergency_filenames_retain_semantic_music_priority(module, monkeypatch):
+    _, player = configure_silent_music(module, monkeypatch)
+    names = {"lockdown": "district-custom-lockdown.mp3", "all_clear": "district-custom-clear.mp3"}
+    monkeypatch.setattr(module, "audio_file_for_key", lambda key: names[key])
+    monkeypatch.setattr(module, "audio_display_name", lambda filename: filename)
+    process = SimpleNamespace(poll=lambda: None)
+    calls = []
+    monkeypatch.setattr(module, "_trigger_bell_outputs", lambda file, **kwargs: calls.append(file) or [process])
+    module.run_pixelsis_command({"type": "lockdown", "payload": {}})
+    assert player.snapshot()["emergency_active"] is True
+    monkeypatch.setattr(process, "poll", lambda: 0)
+    command = silent_music_command("music_play", 1)
+    with pytest.raises(ValueError, match="bell or emergency"):
+        module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    module.run_pixelsis_command({"type": "all_clear", "payload": {}})
+    assert player.snapshot()["emergency_active"] is False
+    assert calls == [names["lockdown"], names["all_clear"]]
+    module._run_music_command(command, module.MusicVolumePolicy(), 1800)
+    assert player.snapshot()["status"] == "starting"

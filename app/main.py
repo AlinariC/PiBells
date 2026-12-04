@@ -7,7 +7,9 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -25,6 +27,11 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .music_library import MusicLibrary, pairing_identity, paired_music_request
+from .music_player import MusicOutput, MusicPlayer
+from .music_volume import MusicVolumePolicy
+
+
 BASE_DIR = Path(os.environ.get("PIBELLS_BASE_DIR", Path(__file__).resolve().parent.parent)).resolve()
 SCHEDULE_FILE = BASE_DIR / "schedule.json"
 DEVICES_FILE = BASE_DIR / "devices.json"
@@ -36,6 +43,9 @@ BARIX_SCAN_RANGES_FILE = BASE_DIR / "barix-scan-ranges.json"
 PIXELSIS_CONFIG_FILE = BASE_DIR / "pixelsis-pairing.json"
 LEGACY_THREADHALL_CONFIG_FILE = BASE_DIR / "threadhall-pairing.json"
 PIXELSIS_COMMAND_HISTORY_FILE = BASE_DIR / "pixelsis-command-history.json"
+MUSIC_DIR = BASE_DIR / "music"
+MUSIC_SETTINGS_FILE = BASE_DIR / "music-settings.json"
+MUSIC_COMMAND_HISTORY_FILE = BASE_DIR / "music-command-history.json"
 STATIC_DIR = BASE_DIR / "static"
 
 SUPPORTED_AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".m4a"}
@@ -80,6 +90,26 @@ sessions: Dict[str, str] = {}
 loop_processes: List[subprocess.Popen] = []
 daemon_started = False
 pixelsis_sync_started = False
+music_sync_started = False
+music_sync_thread: Optional[threading.Thread] = None
+music_control_lock = threading.RLock()
+music_player: Optional[MusicPlayer] = None
+music_library: Optional[MusicLibrary] = None
+music_library_worker: Optional[threading.Thread] = None
+music_library_manifest_key = ""
+music_ack_worker: Optional[threading.Thread] = None
+music_shutdown = threading.Event()
+music_authority_key: Optional[str] = None
+music_authority_generation = 0
+music_authority_depth = 0
+music_authority_initialized = False
+music_library_attempt_at = 0.0
+music_priority_epoch = 0
+music_last_priority_monotonic = 0.0
+music_requested_after_server_time: Optional[float] = None
+music_link_key: Optional[str] = None
+music_connection_requested_after: Optional[float] = None
+
 
 DEFAULT_AUDIO_KEY_FILES = {
     "start_day": "bell-start-warm-chime.mp3",
@@ -1022,6 +1052,13 @@ def run_pixelsis_command(command: Dict[str, Any]) -> str:
         raise HTTPException(status_code=422, detail="Schedule name is required")
     if command_type not in {"PLAY_SOUND", "TEST_OUTPUT", "EMERGENCY_ALERT"} and not emergency_action:
         raise HTTPException(status_code=422, detail=f"Unsupported PixelSIS command: {raw_type}")
+    music_revision = payload.get("music_stop_revision")
+    if type(music_revision) is int and music_revision > 0:
+        try:
+            record_music_priority_revision(music_revision)
+        except Exception:
+            stop_music("Music interrupted by priority audio")
+            print("Music command journal could not record priority; bell playback will continue")
     sound_key = str(
         payload.get("sound_key")
         or emergency_action
@@ -1031,6 +1068,10 @@ def run_pixelsis_command(command: Dict[str, Any]) -> str:
     trigger_options: Dict[str, Any] = {"loop": bool(payload.get("loop", False))}
     if "output_keys" in payload:
         trigger_options["output_keys"] = payload.get("output_keys")
+    if music_player is not None or music_feature_enabled():
+        action = emergency_action or (sound_key if sound_key in EMERGENCY_SOUND_KEYS else "")
+        if action:
+            trigger_options["music_action"] = action
     trigger_bell(sound_file, **trigger_options)
     return f"Played {audio_display_name(sound_file)} for {payload.get('label') or command_type}"
 
@@ -1304,6 +1345,442 @@ def start_pixelsis_sync() -> None:
     threading.Thread(target=pixelsis_sync_loop, daemon=True).start()
 
 
+def music_feature_enabled() -> bool:
+    explicit = os.environ.get("PIBELLS_MUSIC_ENABLED")
+    if explicit is not None:
+        return explicit == "1"
+    try:
+        descriptor = os.open(MUSIC_SETTINGS_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return False
+            data = os.read(descriptor, 4097)
+        finally:
+            os.close(descriptor)
+        if len(data) > 4096:
+            return False
+        settings = json.loads(data)
+        return isinstance(settings, dict) and settings.get("enabled") is True
+    except Exception:
+        # Optional music configuration must never interrupt the legacy bell path.
+        return False
+
+
+def music_runtime_ready() -> bool:
+    return music_feature_enabled() and shutil.which("ffmpeg") is not None
+
+
+def music_background_allowed() -> bool:
+    return not any(os.environ.get(name) == "1" for name in (
+        "PIBELLS_DISABLE_DAEMON", "PIBELLS_DISABLE_THREADHALL_SYNC", "PIBELLS_DISABLE_PIXELSIS_SYNC",
+    ))
+
+
+def music_capability_ready() -> bool:
+    return (music_runtime_ready() and music_background_allowed() and music_sync_started
+            and music_sync_thread is not None and music_sync_thread.is_alive()
+            and not music_shutdown.is_set())
+
+
+def music_config_key(config: Dict[str, Any]) -> Optional[str]:
+    try:
+        return pairing_identity(config)
+    except (ValueError, TypeError):
+        return None
+
+
+def stop_music(reason: str = "Music stopped") -> None:
+    if music_player is not None:
+        if music_player.snapshot()["status"] != "interrupted":
+            music_player.stop(message=reason)
+
+
+def begin_music_authority_change() -> bool:
+    global music_authority_depth, music_authority_generation, music_authority_key, music_library_manifest_key, music_link_key, music_connection_requested_after
+    if not music_feature_enabled() and music_player is None:
+        return False
+    with music_control_lock:
+        music_authority_depth += 1
+        music_authority_generation += 1
+        music_authority_key = None
+        music_link_key, music_connection_requested_after = None, None
+        if music_player is not None:
+            music_player.reset_authority()
+        music_library_manifest_key = ""
+        if music_library is not None:
+            music_library.reset()
+    return True
+
+
+def finish_music_authority_change(config: Dict[str, Any]) -> None:
+    global music_authority_depth, music_authority_key, music_authority_initialized
+    with music_control_lock:
+        music_authority_depth = max(0, music_authority_depth - 1)
+        if music_authority_depth == 0:
+            music_authority_key = music_config_key(config)
+            music_authority_initialized = True
+
+
+def _music_services() -> Tuple[MusicPlayer, MusicLibrary]:
+    global music_player, music_library
+    if music_player is None:
+        music_player = MusicPlayer()
+    if music_library is None:
+        music_library = MusicLibrary(MUSIC_DIR)
+    return music_player, music_library
+
+
+def _music_history(config: Dict[str, Any]) -> Dict[str, Any]:
+    owner = pairing_identity(config)
+    history = read_json(MUSIC_COMMAND_HISTORY_FILE, {})
+    if not isinstance(history, dict) or history.get("owner") != owner:
+        return {"owner": owner, "highest_revision": 0, "last_session_id": "", "commands": {}, "closed_sessions": []}
+    if type(history.get("highest_revision")) is not int or history["highest_revision"] < 0:
+        raise ValueError("Music command journal is invalid; music remains stopped")
+    if not isinstance(history.get("commands"), dict) or not isinstance(history.get("closed_sessions"), list):
+        raise ValueError("Music command journal is invalid; music remains stopped")
+    return history
+
+
+def _save_music_history(history: Dict[str, Any]) -> None:
+    pending = {key: value for key, value in history["commands"].items() if value.get("pending_ack")}
+    completed = {key: value for key, value in history["commands"].items() if not value.get("pending_ack")}
+    history["commands"] = {**dict(list(completed.items())[-500:]), **pending}
+    write_json(MUSIC_COMMAND_HISTORY_FILE, history)
+    MUSIC_COMMAND_HISTORY_FILE.chmod(0o600)
+
+
+def record_music_priority_revision(revision: int) -> None:
+    """Manual bells can cancel an unseen, older cloud Play before it arrives."""
+    if not music_feature_enabled():
+        return
+    with music_control_lock:
+        config = load_threadhall_config()
+        if music_config_key(config) is None:
+            stop_music("Music interrupted by priority audio")
+            return
+        history = _music_history(config)
+        if revision > history["highest_revision"]:
+            history["highest_revision"] = revision
+            if music_player is not None and music_player.snapshot().get("session_id"):
+                actual = music_player.snapshot()
+                history["last_session_id"] = actual["session_id"]
+                history["closed_sessions"].append(actual["session_id"])
+                music_player.command_stop(session_id=actual["session_id"], revision=revision)
+            _save_music_history(history)
+
+
+def note_music_priority_started() -> None:
+    global music_priority_epoch, music_last_priority_monotonic, music_requested_after_server_time
+    with music_control_lock:
+        music_priority_epoch += 1
+        music_last_priority_monotonic = time.monotonic()
+        music_requested_after_server_time = None
+
+
+def music_connection_lost() -> None:
+    global music_link_key, music_connection_requested_after
+    with music_control_lock:
+        music_link_key, music_connection_requested_after = None, None
+        stop_music("Music stopped because synchronization failed; choose Play after reconnecting")
+
+
+def _music_queue_library(config: Dict[str, Any], tracks: list, generation: int) -> None:
+    global music_library_worker, music_library_manifest_key, music_library_attempt_at
+    if music_library_worker is not None and music_library_worker.is_alive():
+        return
+    player, library = _music_services()
+    key = hashlib.sha256(json.dumps([pairing_identity(config), tracks], sort_keys=True).encode()).hexdigest()
+    retry = any(not item.get("ready") for item in library.readiness()) and time.monotonic() - music_library_attempt_at > 30
+    if key == music_library_manifest_key and not retry:
+        return
+    music_library_manifest_key, music_library_attempt_at = key, time.monotonic()
+
+    def populate():
+        try:
+            library.sync(config, tracks)
+            with music_control_lock:
+                if generation != music_authority_generation or music_authority_depth:
+                    library.reset()
+        except Exception:
+            # Details in each readiness item must never expose paired credentials.
+            with music_control_lock:
+                library.reset()
+
+    music_library_worker = threading.Thread(target=populate, daemon=True, name="pibells-music-cache")
+    music_library_worker.start()
+
+
+def _music_queue_acknowledgements(config: Dict[str, Any], native_receipts: bool) -> None:
+    global music_ack_worker
+    if music_ack_worker is not None and music_ack_worker.is_alive():
+        return
+    captured_key = music_config_key(config)
+
+    def deliver():
+        with music_control_lock:
+            history = _music_history(config)
+            pending = [(key, value) for key, value in history["commands"].items() if value.get("pending_ack")]
+        for command_id, outcome in pending:
+            try:
+                if music_config_key(load_threadhall_config()) != captured_key:
+                    return
+                if native_receipts:
+                    receipt = paired_music_request(config, {
+                        "device_uuid": config["device_uuid"],
+                        "status": outcome["status"],
+                    }, f"api/pibells/v1/music/commands/{command_id}/ack")
+                    if receipt.get("ok") is not True:
+                        return
+                else:
+                    acknowledge_threadhall_command(config, command_id, outcome["status"], outcome["summary"], outcome.get("detail", {}))
+                with music_control_lock:
+                    current = _music_history(config)
+                    if command_id in current["commands"]:
+                        current["commands"][command_id]["pending_ack"] = False
+                        _save_music_history(current)
+            except Exception:
+                return
+
+    music_ack_worker = threading.Thread(target=deliver, daemon=True, name="pibells-music-receipts")
+    music_ack_worker.start()
+
+
+def _run_music_command(command: Dict[str, Any], policy: MusicVolumePolicy, maximum_seconds: int) -> None:
+    player, library = _music_services()
+    payload = command["payload"]
+    kind = command["type"]
+    session_id, revision = payload["session_id"], payload["revision"]
+    if kind == "music_stop":
+        player.command_stop(session_id=session_id, revision=revision)
+        return
+    if kind == "music_play":
+        keys = payload.get("output_keys")
+        if not isinstance(keys, list) or not keys:
+            raise ValueError("Select at least one configured music output")
+        selected, local = resolve_output_targets(keys)
+        if local and shutil.which("aplay") is None:
+            raise ValueError("Local music output requires aplay")
+        outputs = [MusicOutput(device_key(device), device.ip, device.port) for device in selected]
+        if local:
+            outputs.append(MusicOutput("local"))
+        track_id = str(payload.get("track_id") or "")
+        player.play(session_id=session_id, revision=revision, track_id=track_id,
+                    path=library.path_for(track_id), outputs=outputs,
+                    volume_percent=payload["volume_percent"], muted=payload["muted"],
+                    expires_at=payload["expires_at"], policy=policy, maximum_seconds=maximum_seconds)
+        return
+    actual = player.snapshot()
+    if payload.get("expires_at") != actual.get("expires_at"):
+        raise ValueError("Music session expiration cannot be changed")
+    if kind == "music_pause":
+        player.pause(session_id=session_id, revision=revision)
+    elif kind == "music_resume":
+        player.resume(session_id=session_id, revision=revision)
+    elif kind == "music_volume":
+        player.update(session_id=session_id, revision=revision,
+                      volume_percent=payload["volume_percent"], muted=payload["muted"])
+    else:
+        raise ValueError("Unsupported music command")
+
+
+def _apply_music_commands(config: Dict[str, Any], commands: list, policy: MusicVolumePolicy, maximum_seconds: int) -> None:
+    player, _ = _music_services()
+    history = _music_history(config)
+    if player.snapshot()["session_id"] is None and history.get("last_session_id"):
+        player.restore_stopped_session(history["last_session_id"], history["highest_revision"], history["closed_sessions"])
+    def command_order(item):
+        if not isinstance(item, dict) or not isinstance(item.get("payload"), dict) or type(item["payload"].get("revision")) is not int:
+            return (2, -1)
+        return (0 if item.get("type") == "music_stop" else 1, item["payload"]["revision"])
+
+    for command in sorted(commands, key=command_order):
+        if not isinstance(command, dict):
+            continue
+        command_id = str(command.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", command_id) or command_id in history["commands"]:
+            continue
+        payload = command.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        revision, session_id = payload.get("revision"), payload.get("session_id")
+        if type(revision) is not int or revision < 1 or not isinstance(session_id, str) or not session_id.strip():
+            continue
+        occurred = datetime.now(timezone.utc).isoformat()
+        outcome = {"status": "failed", "summary": "Music execution interrupted; it will not be replayed", "occurred_at": occurred, "pending_ack": True}
+        history["commands"][command_id] = outcome
+        if revision <= history["highest_revision"]:
+            outcome["summary"] = "Stale music command revision was rejected"
+            _save_music_history(history)
+            continue
+        history["highest_revision"], history["last_session_id"] = revision, session_id
+        if command.get("type") in {"music_stop", "music_play"}:
+            previous = player.snapshot().get("session_id")
+            if previous and previous != session_id:
+                history["closed_sessions"].append(previous)
+            if command.get("type") == "music_stop":
+                history["closed_sessions"].append(session_id)
+        history["closed_sessions"] = list(dict.fromkeys(history["closed_sessions"]))[-1000:]
+        _save_music_history(history)
+        try:
+            expires = payload.get("command_expires_at") or command.get("command_expires_at")
+            expiry = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+            if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc):
+                raise ValueError("Music command expired before execution")
+            if expiry.timestamp() > time.time() + 65:
+                raise ValueError("Music command validity exceeds sixty seconds")
+            if command.get("type") in {"music_play", "music_resume"} and (music_last_priority_monotonic or music_connection_requested_after is not None):
+                requested = datetime.fromisoformat(str(payload.get("requested_at") or command.get("requested_at")).replace("Z", "+00:00"))
+                barriers = [value for value in (music_requested_after_server_time, music_connection_requested_after) if value is not None]
+                if requested.tzinfo is None or (music_last_priority_monotonic and music_requested_after_server_time is None) or (barriers and requested.timestamp() <= max(barriers)):
+                    raise ValueError("Music request predates a bell or announcement; choose Play again")
+            _run_music_command(command, policy, maximum_seconds)
+            outcome.update(status="acknowledged", summary="Music command accepted by controller")
+        except Exception as exc:
+            outcome["summary"] = str(getattr(exc, "detail", exc))[:240]
+            player.stop(status="error", message=outcome["summary"])
+        _save_music_history(history)
+
+
+def sync_music_once() -> Dict[str, Any]:
+    global music_authority_initialized, music_authority_key, music_authority_generation, music_library_manifest_key, music_requested_after_server_time, music_link_key, music_connection_requested_after
+    if not music_runtime_ready():
+        stop_music("Music is disabled on this controller")
+        music_link_key, music_connection_requested_after = None, None
+        return {"poll_seconds": 5}
+    with music_control_lock:
+        config = load_threadhall_config()
+        key = music_config_key(config)
+        if music_authority_depth or key is None:
+            stop_music("Complete controller pairing is required for music")
+            music_link_key, music_connection_requested_after = None, None
+            return {"poll_seconds": 5}
+        if not music_authority_initialized or key != music_authority_key:
+            if music_player is not None:
+                music_player.reset_authority()
+            music_library_manifest_key = ""
+            if music_library is not None:
+                music_library.reset()
+            music_authority_key, music_authority_initialized = key, True
+            music_authority_generation += 1
+        generation = music_authority_generation
+        priority_epoch = music_priority_epoch
+        player, library = _music_services()
+        history = _music_history(config)
+        if player.snapshot()["session_id"] is None and history.get("last_session_id"):
+            player.restore_stopped_session(history["last_session_id"], history["highest_revision"], history["closed_sessions"])
+        ready = library.readiness() if library.owner == pairing_identity(config) else []
+        payload = {"device_uuid": config["device_uuid"], "music": player.snapshot(), "music_library": ready}
+    sent_monotonic = time.monotonic()
+    try:
+        response = paired_music_request(config, payload)
+    except Exception:
+        music_connection_lost()
+        raise
+    with music_control_lock:
+        if music_authority_depth or generation != music_authority_generation or key != music_authority_key or key != music_config_key(load_threadhall_config()):
+            stop_music("Late music response ignored after controller pairing changed")
+            return {"poll_seconds": 5}
+        if priority_epoch != music_priority_epoch:
+            stop_music("Late music response ignored after a bell or announcement")
+            return {"poll_seconds": 5}
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise ValueError("Invalid music synchronization payload")
+        server_time = datetime.fromisoformat(str(data.get("server_time")).replace("Z", "+00:00"))
+        if server_time.tzinfo is None:
+            raise ValueError("Music server time must include a timezone")
+        if music_link_key != key:
+            music_link_key = key
+            music_connection_requested_after = server_time.timestamp()
+        if music_last_priority_monotonic:
+            # Using request-send time gives a conservative barrier even with
+            # network latency and a controller wall clock that differs from UTC.
+            music_requested_after_server_time = server_time.timestamp() + music_last_priority_monotonic - sent_monotonic
+        if data.get("enabled") is not True:
+            stop_music("Music disabled by Threadhall")
+            return {"poll_seconds": 5}
+        policy_data = data.get("policy", {})
+        default = policy_data.get("default_volume_percent", 25)
+        ceiling = policy_data.get("max_volume_percent", 50)
+        if type(ceiling) is not int or not 0 <= ceiling <= 50:
+            raise ValueError("Invalid music volume ceiling")
+        policy = MusicVolumePolicy(default, ceiling)
+        maximum = policy_data.get("max_session_seconds", 1800)
+        if type(maximum) is not int or not 1 <= maximum <= 1800:
+            raise ValueError("Invalid music session time limit")
+        tracks = data.get("library", {}).get("tracks", [])
+        if not isinstance(tracks, list) or len(tracks) > 200:
+            raise ValueError("Invalid music library")
+        _music_queue_library(config, tracks, generation)
+        commands = data.get("commands", [])
+        if not isinstance(commands, list) or len(commands) > 100:
+            raise ValueError("Invalid music command batch")
+        _apply_music_commands(config, commands, policy, maximum)
+        _music_queue_acknowledgements(config, data.get("native_receipts") is True)
+        return {"poll_seconds": 2 if player.snapshot()["status"] in {"starting", "playing", "paused"} else 5}
+
+
+def music_sync_loop() -> None:
+    while not music_shutdown.is_set():
+        delay = 5
+        try:
+            delay = sync_music_once()["poll_seconds"]
+        except Exception:
+            music_connection_lost()
+        music_shutdown.wait(delay)
+
+
+def start_music_sync() -> None:
+    global music_sync_started, music_sync_thread
+    if music_sync_started or not music_runtime_ready() or not music_background_allowed():
+        return
+    music_shutdown.clear()
+    try:
+        music_sync_thread = threading.Thread(target=music_sync_loop, daemon=True, name="pibells-music-sync")
+        music_sync_thread.start()
+        music_sync_started = True
+    except Exception:
+        music_sync_thread = None
+        music_sync_started = False
+        print("Music worker could not start; existing bell services will continue")
+
+
+
+# Preserve the deployed pairing and sync implementations; music is an opt-in
+# addition guarded by a separate lock and can never migrate their state.
+_music_save_config_without_guard = save_pixelsis_config
+_music_pair_without_guard = pair_pixelsis
+_music_sync_payload_without_capability = pixelsis_sync_payload
+
+
+def save_pixelsis_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    previous = load_pixelsis_config()
+    changed = music_config_key(previous) != music_config_key({**previous, **config})
+    guarded = begin_music_authority_change() if changed else False
+    try:
+        return _music_save_config_without_guard(config)
+    finally:
+        if guarded:
+            finish_music_authority_change(load_pixelsis_config())
+
+
+def pair_pixelsis(body: PixelSISPairRequest) -> Dict[str, Any]:
+    guarded = begin_music_authority_change()
+    try:
+        return _music_pair_without_guard(body)
+    finally:
+        if guarded:
+            finish_music_authority_change(load_pixelsis_config())
+
+
+def pixelsis_sync_payload(config: Dict[str, Any]) -> Dict[str, Any]:
+    payload = _music_sync_payload_without_capability(config)
+    if music_capability_ready():
+        payload["capabilities"]["music_library_v1"] = True
+    return payload
+
+
 # Compatibility aliases for existing PiBells deployments and local extensions.
 normalize_threadhall_base_url = normalize_pixelsis_base_url
 load_threadhall_config = load_pixelsis_config
@@ -1454,6 +1931,7 @@ def stop_loops() -> None:
     processes = loop_processes
     loop_processes = []
     terminate_processes(processes)
+    stop_music()
 
 
 def get_local_ip() -> str:
@@ -1817,7 +2295,42 @@ def trigger_bell(
     sound_file: str,
     loop: bool = False,
     output_keys: Optional[List[str]] = None,
+    music_action: Optional[str] = None,
 ) -> None:
+    player = music_player
+    if player is not None or music_feature_enabled():
+        try:
+            with music_control_lock:
+                note_music_priority_started()
+                if player is None:
+                    player, _ = _music_services()
+        except Exception:
+            # A partially initialized player still needs the priority gate.
+            player = music_player
+            print("Music priority initialization failed; existing bells will continue")
+    if player is None:
+        _trigger_bell_outputs(sound_file, loop=loop, output_keys=output_keys)
+        return
+    processes: List[subprocess.Popen] = []
+    try:
+        sound_key = music_action or next((key for key, filename in DEFAULT_AUDIO_KEY_FILES.items() if filename == sound_file), "")
+        try:
+            player.begin_bell(emergency=sound_key in EMERGENCY_SOUND_KEYS - {"all_clear"}, all_clear=sound_key == "all_clear")
+        except Exception:
+            print("Music cleanup failed; priority bell playback will continue")
+        processes = _trigger_bell_outputs(sound_file, loop=loop, output_keys=output_keys)
+    finally:
+        try:
+            player.complete_bell_start(processes)
+        except Exception:
+            print("Music priority gate could not be updated")
+
+
+def _trigger_bell_outputs(
+    sound_file: str,
+    loop: bool = False,
+    output_keys: Optional[List[str]] = None,
+) -> List[subprocess.Popen]:
     global loop_processes
     sound_file = ensure_audio_exists(sound_file)
     devices = load_devices()
@@ -1949,7 +2462,7 @@ def trigger_bell(
             loop_processes = []
             terminate_processes(started_procs)
             raise
-        return
+        return started_procs
 
     procs = [proc for proc in [start_stream(device) for device in selected_devices] if proc]
     try:
@@ -1964,6 +2477,7 @@ def trigger_bell(
         raise
     if procs:
         threading.Thread(target=reap_processes, args=(procs,), daemon=True).start()
+    return procs
 
 
 def dispatch_due_events(now: Optional[datetime] = None) -> None:
@@ -2006,7 +2520,9 @@ def start_daemon() -> None:
 async def lifespan(_: FastAPI):
     start_daemon()
     start_pixelsis_sync()
+    start_music_sync()
     yield
+    music_shutdown.set()
     stop_loops()
 
 
@@ -2103,6 +2619,19 @@ def unpair_pixelsis() -> Dict[str, Any]:
     })
     save_pixelsis_command_history({})
     return safe_pixelsis_status()
+
+
+
+_music_unpair_without_guard = unpair_pixelsis
+
+
+def unpair_pixelsis() -> Dict[str, Any]:
+    guarded = begin_music_authority_change()
+    try:
+        return _music_unpair_without_guard()
+    finally:
+        if guarded:
+            finish_music_authority_change(load_pixelsis_config())
 
 
 @app.post("/api/pixelsis/unpair")
